@@ -40,7 +40,8 @@ public class KeyboardView extends View {
     private final Listener listener;
     private int layout = LAYOUT_SINGLE;
     private List<String> candidates = new ArrayList<>();
-    private boolean shift, capsLock;
+    private boolean shift, capsLock, expanded;
+    private String barNote; // 非空时在候选栏显示提示（如 词库加载中）
 
     private final Paint bg = new Paint(), keyBg = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG),
             sub = new Paint(Paint.ANTI_ALIAS_FLAG), glow = new Paint(Paint.ANTI_ALIAS_FLAG), line = new Paint();
@@ -62,7 +63,7 @@ public class KeyboardView extends View {
         @Override public void run() {
             if (swiping) return;
             longFired = true;
-            if (layout == LAYOUT_SINGLE && !inBar) {
+            if (layout == LAYOUT_SINGLE && !inBar && !expanded) {
                 zooming = true;
                 float slot = downX / (getWidth() / 26f) - 0.5f;
                 int c = Math.round(slot);
@@ -92,12 +93,16 @@ public class KeyboardView extends View {
 
     public void setLayoutMode(int l) { layout = l; zooming = false; requestLayout(); invalidate(); }
     public int getLayoutMode() { return layout; }
-    public void setCandidates(List<String> c) { candidates = c; invalidate(); }
+    public void setCandidates(List<String> c) { candidates = c; if (c.size() <= 3 && expanded) { expanded = false; requestLayout(); } invalidate(); }
+    public void setBarNote(String n) { barNote = n; invalidate(); }
+    private float expandH() { return 3 * 48 * dp; }
     public void setShift(boolean s, boolean lock) { shift = s; capsLock = lock; invalidate(); }
 
     @Override protected void onMeasure(int w, int h) {
         int width = MeasureSpec.getSize(w);
-        float height = candH + (layout == LAYOUT_SINGLE ? stripH : 4 * rowH) + 6 * dp;
+        float body = layout == LAYOUT_SINGLE ? stripH : 4 * rowH;
+        if (expanded) body = Math.max(body, expandH());
+        float height = candH + body + 6 * dp;
         setMeasuredDimension(width, (int) height);
     }
 
@@ -106,10 +111,11 @@ public class KeyboardView extends View {
         int W = getWidth();
         c.drawRect(0, 0, W, getHeight(), bg);
         drawBar(c, W);
-        if (layout == LAYOUT_SINGLE) drawStrip(c, W); else drawFull(c, W);
+        if (expanded) drawExpanded(c, W);
+        else if (layout == LAYOUT_SINGLE) drawStrip(c, W); else drawFull(c, W);
     }
 
-    private float barBtnW() { return 52 * dp; }
+    private float barBtnW() { return 46 * dp; }
 
     private void drawBar(Canvas c, int W) {
         float b = barBtnW();
@@ -118,7 +124,10 @@ public class KeyboardView extends View {
         c.drawText(layout == LAYOUT_SINGLE ? "全键" : "单行", b / 2, cy, sub);
         c.drawText("⌫", W - b * 1.5f, cy, text);
         c.drawText("⏎", W - b / 2, cy, text);
-        float x0 = b, x1 = W - 2 * b, cw = (x1 - x0) / 3;
+        boolean more = candidates.size() > 3;
+        c.drawText(expanded ? "▴" : "▾", W - b * 2.5f, cy, more ? text : line);
+        float x0 = b, x1 = W - 3 * b, cw = (x1 - x0) / 3;
+        if (barNote != null) { sub.setTextSize(13 * dp); c.drawText(barNote, (x0 + x1) / 2, cy, sub); c.drawRect(0, candH - dp, W, candH, line); return; }
         List<String> show = candidates;
         for (int i = 0; i < 3; i++) {
             String s = i < show.size() ? show.get(i) : "";
@@ -132,6 +141,18 @@ public class KeyboardView extends View {
             if (i > 0) c.drawRect(x0 + cw * i, candH * 0.3f, x0 + cw * i + dp, candH * 0.7f, line);
         }
         c.drawRect(0, candH - dp, W, candH, line);
+    }
+
+    private static final int EXP_COLS = 3;
+    private void drawExpanded(Canvas c, int W) {
+        float top = candH + 3 * dp, ch = 48 * dp, cw = W / (float) EXP_COLS;
+        text.setTextSize(17 * dp);
+        for (int i = 3; i < candidates.size() && i < 3 + EXP_COLS * 3; i++) {
+            int j = i - 3, r = j / EXP_COLS, col = j % EXP_COLS;
+            RectF rr = new RectF(col * cw + 3 * dp, top + r * ch + 3 * dp, (col + 1) * cw - 3 * dp, top + (r + 1) * ch - 3 * dp);
+            c.drawRoundRect(rr, 8 * dp, 8 * dp, keyBg);
+            c.drawText(candidates.get(i), rr.centerX(), rr.centerY() + 6 * dp, text);
+        }
     }
 
     private void drawStrip(Canvas c, int W) {
@@ -224,7 +245,7 @@ public class KeyboardView extends View {
                 if (inBar && x > getWidth() - 2 * barBtnW() && x < getWidth() - barBtnW()) {
                     listener.onBackspace(); tick(); handler.postDelayed(repeatDel, 400);
                 } else handler.postDelayed(longPress, 320);
-                if (!inBar && layout != LAYOUT_SINGLE) { pressedKey = keyAt(x, y); invalidate(); }
+                if (!inBar && !expanded && layout != LAYOUT_SINGLE) { pressedKey = keyAt(x, y); invalidate(); }
                 return true;
             case MotionEvent.ACTION_MOVE:
                 curX = x; curY = y;
@@ -244,8 +265,9 @@ public class KeyboardView extends View {
                     listener.onTap(new Decoder.Tap(pos[0], 0, ch), ch, Decoder.MODE_SINGLE);
                     tick(); invalidate(); return true;
                 }
-                if (swiping) { handleSwipe(x - downX, y - downY); invalidate(); return true; }
+                if (swiping) { if (expanded) { expanded = false; requestLayout(); } else handleSwipe(x - downX, y - downY); invalidate(); return true; }
                 if (inBar) { handleBarTap(x); return true; }
+                if (expanded) { handleExpandedTap(x, y); return true; }
                 if (layout == LAYOUT_SINGLE) handleStripTap(x);
                 else if (pk != null) handleKey(pk, x, y);
                 invalidate();
@@ -284,10 +306,22 @@ public class KeyboardView extends View {
             setLayoutMode(nl); listener.onModeChanged(nl);
         } else if (x > W - b) listener.onEnter();
         else if (x > W - 2 * b) { /* 退格已在按下时处理 */ }
-        else {
-            int i = (int) ((x - b) / ((W - 3 * b) / 3));
+        else if (x > W - 3 * b) {
+            if (candidates.size() > 3 || expanded) { expanded = !expanded; requestLayout(); invalidate(); }
+        } else {
+            if (barNote != null) return;
+            int i = (int) ((x - b) / ((W - 4 * b) / 3));
             listener.onCandidate(Math.max(0, Math.min(2, i)));
         }
+    }
+
+    private void handleExpandedTap(float x, float y) {
+        float top = candH + 3 * dp, ch = 48 * dp, cw = getWidth() / (float) EXP_COLS;
+        int r = (int) ((y - top) / ch), col = (int) (x / cw);
+        int i = 3 + r * EXP_COLS + col;
+        tick();
+        expanded = false; requestLayout(); invalidate();
+        if (r >= 0 && r < 3 && i < candidates.size()) listener.onCandidate(i);
     }
 
     private void handleStripTap(float x) {

@@ -3,8 +3,8 @@
 向 Minuum 致敬的安卓单行输入法：字母压成一行，点个大概位置，靠解码器猜词。
 
 ## 下载
-最新版：[releases/v0.1.0/onerow-0.1.0.apk](releases/v0.1.0/onerow-0.1.0.apk)
-SHA-256：`5e1e44e4d76d86ef048a98869cd9bdaaafe62db8cf39425e78b9489e94701ed0`
+最新版：[releases/v0.2.0/onerow-0.2.0.apk](releases/v0.2.0/onerow-0.2.0.apk)
+SHA-256：`0b9f285178c0799fec35b9e8c75d937fba54654ba517fc5fdde8040eb1d7082a`
 
 ## 用法
 - 单行：随便点大概位置，第一候选直接显示在输入框里
@@ -17,6 +17,7 @@ SHA-256：`5e1e44e4d76d86ef048a98869cd9bdaaafe62db8cf39425e78b9489e94701ed0`
 
 ## 进度
 - v0.1.0：M0 英文（单行模糊解码、全键盘、符号页、手势、本地学习）
+- v0.2.0：修复候选不出现（输入框光标回调误判导致每个字母被单独上屏）；上下文二元模型猜词；点击偏差自校准；▾ 展开最多 12 个候选；自己打的新词会进词典
 - 下一步：中文拼音、中英混输
 
 ## 构建
@@ -24,4 +25,4 @@ SHA-256：`5e1e44e4d76d86ef048a98869cd9bdaaafe62db8cf39425e78b9489e94701ed0`
 解码器回归测试：`test/Sim.java`。
 
 ## 许可
-英文词频表来自 [hermitdave/FrequencyWords](https://github.com/hermitdave/FrequencyWords)（CC-BY-SA-4.0）。
+英文词频表来自 [hermitdave/FrequencyWords](https://github.com/hermitdave/FrequencyWords)（CC-BY-SA-4.0）；英文二元词频来自 Peter Norvig 的 count_2w（Google Web Trillion Word Corpus 摘取）。

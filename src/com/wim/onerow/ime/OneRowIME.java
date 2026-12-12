@@ -30,6 +30,10 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     private List<String> cands = new ArrayList<>();
     private boolean capFirst, allCaps, literalMode, lastAutoSpace, dirtyUser;
     private static final List<String> PUNCT = Arrays.asList(".", ",", "?");
+    private volatile String loadError;
+    private int selStart = -1, composeStart = -1, composeMax = 0;
+    private String prevWord;
+    private static final int N_CANDS = 12;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -38,8 +42,14 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
                 Decoder d = new Decoder();
                 d.load(getAssets().open("en_dict.txt"));
                 d.setUserCounts(loadUser());
+                loadOffsets(d);
                 decoder = d;
-            } catch (Exception e) { e.printStackTrace(); }
+                if (view != null) view.post(new Runnable() { public void run() { if (!taps.isEmpty()) redecode(); else showCands(); } });
+                try { d.loadBigrams(getAssets().open("en_bigram.txt")); } catch (Throwable e) { e.printStackTrace(); }
+            } catch (Throwable e) {
+                loadError = String.valueOf(e);
+                if (view != null) view.post(new Runnable() { public void run() { showCands(); } });
+            }
         }}).start();
     }
 
@@ -52,6 +62,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         super.onStartInputView(info, restarting);
         resetComposing();
         lastAutoSpace = false;
+        selStart = info.initialSelStart;
         int cls = info.inputType & InputType.TYPE_MASK_CLASS;
         int var = info.inputType & InputType.TYPE_MASK_VARIATION;
         literalMode = false;
@@ -76,7 +87,11 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
 
     @Override public void onUpdateSelection(int oss, int ose, int nss, int nse, int cs, int ce) {
         super.onUpdateSelection(oss, ose, nss, nse, cs, ce);
-        if (!taps.isEmpty() && (ce == -1 || nss != ce || nse != ce)) {
+        selStart = nss;
+        if (taps.isEmpty()) return;
+        if (cs >= 0 && composeStart < 0) composeStart = cs;
+        boolean moved = nss != nse || (composeStart >= 0 && (nss < composeStart || nss > composeStart + composeMax));
+        if (moved) {
             InputConnection ic = getCurrentInputConnection();
             resetComposing();
             if (ic != null) ic.finishComposingText();
@@ -87,13 +102,17 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     // ---------------- 键盘回调 ----------------
     @Override public void onTap(Decoder.Tap tap, char near, int mode) {
         InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
-        if (literalMode || decoder == null) {
+        if (literalMode) {
             commitWithCase(ic, String.valueOf(near));
             return;
         }
         if (!taps.isEmpty() && mode != tapMode) commitTop(false);
         if (taps.isEmpty()) {
             tapMode = mode;
+            CharSequence before = ic.getTextBeforeCursor(48, 0);
+            composeStart = -1; // 由第一次带 candidatesStart 的选区回调确定
+            composeMax = 0;
+            prevWord = prevWordOf(before);
             allCaps = view != null && view.isCapsLock();
             capFirst = allCaps || (view != null && view.isShift()) || autoCapsHere();
             if (view != null) view.consumeShift();
@@ -170,7 +189,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         }
         if (index >= cands.size()) return;
         String w = cands.get(index);
-        if (decoder != null) { decoder.learn(w); dirtyUser = true; }
+        learnWord(w);
         ic.commitText(display(w) + " ", 1);
         resetComposing(); lastAutoSpace = true; updateAutoCaps(); showCands();
     }
@@ -200,21 +219,46 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     // ---------------- 内部 ----------------
     private void redecode() {
         Decoder d = decoder;
-        List<String> res = d.decode(tapMode, taps, 3);
+        InputConnection ic0 = getCurrentInputConnection();
+        if (d == null) {
+            String lit = literalString();
+            cands = new ArrayList<>(); cands.add(lit);
+            if (ic0 != null) { ic0.setComposingText(display(lit), 1); composeMax = Math.max(composeMax, lit.length()); }
+            showCands();
+            return;
+        }
+        List<String> res = d.decode(tapMode, taps, N_CANDS, prevWord);
         String lit = literalString();
         boolean allExact = true;
         for (Decoder.Tap t : taps) if (t.exact == 0) { allExact = false; break; }
         if (allExact || (tapMode == Decoder.MODE_FULL && d.isWord(lit))) {
             res.remove(lit); res.add(0, lit);
         } else if (tapMode == Decoder.MODE_FULL && !res.contains(lit)) {
-            if (res.size() >= 3) res.set(2, lit); else res.add(lit);
+            if (res.size() >= 3) res.add(2, lit); else res.add(lit);
         }
-        if (res.isEmpty()) res.add(lit);
-        while (res.size() > 3) res.remove(res.size() - 1);
+        if (!res.contains(lit)) res.add(lit); // 字面串放最后，打生词时可选
+        while (res.size() > N_CANDS) res.remove(res.size() - 1);
         cands = res;
         InputConnection ic = getCurrentInputConnection();
-        if (ic != null) ic.setComposingText(display(cands.get(0)), 1);
+        if (ic != null) { String t = display(cands.get(0)); ic.setComposingText(t, 1); composeMax = Math.max(composeMax, t.length()); }
         showCands();
+    }
+
+    private void learnWord(String w) {
+        Decoder d = decoder; if (d == null) return;
+        d.learn(w); d.calibrate(tapMode, taps, w); dirtyUser = true;
+    }
+
+    private static String prevWordOf(CharSequence b) {
+        if (b == null) return null;
+        String s = b.toString();
+        int e = s.length();
+        if (e > 0 && s.charAt(e - 1) == ' ') e--;
+        if (e == 0) return null;
+        int i = e;
+        while (i > 0 && (Character.isLetter(s.charAt(i - 1)) || s.charAt(i - 1) == '\'')) i--;
+        if (i == e) return null;
+        return s.substring(i, e).toLowerCase();
     }
 
     private String literalString() {
@@ -227,7 +271,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         InputConnection ic = getCurrentInputConnection();
         if (ic == null || cands.isEmpty()) { resetComposing(); return; }
         String w = cands.get(0);
-        if (decoder != null) { decoder.learn(w); dirtyUser = true; }
+        learnWord(w);
         ic.commitText(display(w) + (addSpace ? " " : ""), 1);
         lastAutoSpace = addSpace;
         resetComposing(); updateAutoCaps(); showCands();
@@ -246,10 +290,11 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         if (view != null) view.consumeShift();
     }
 
-    private void resetComposing() { taps.clear(); nearest.clear(); cands = new ArrayList<>(); capFirst = allCaps = false; }
+    private void resetComposing() { taps.clear(); nearest.clear(); cands = new ArrayList<>(); capFirst = allCaps = false; composeStart = -1; composeMax = 0; }
 
     private void showCands() {
         if (view == null) return;
+        view.setBarNote(loadError != null ? "词库加载失败：" + loadError : (decoder == null && !literalMode ? "词库加载中…" : null));
         if (taps.isEmpty()) view.setCandidates(literalMode ? new ArrayList<String>() : PUNCT);
         else {
             List<String> d = new ArrayList<>();
@@ -270,6 +315,14 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         if (!view.isCapsLock()) view.setShift(autoCapsHere(), false);
     }
 
+    private void loadOffsets(Decoder d) {
+        File f = new File(getFilesDir(), "offsets.txt"); if (!f.exists()) return;
+        try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+            StringBuilder sb = new StringBuilder(); String l; while ((l = br.readLine()) != null) sb.append(l).append('\n');
+            d.offsetsFromString(sb.toString());
+        } catch (Exception ignored) { }
+    }
+
     private Map<String, Integer> loadUser() {
         Map<String, Integer> m = new HashMap<>();
         File f = new File(getFilesDir(), "user_en.txt");
@@ -284,10 +337,12 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         final Decoder d = decoder; if (d == null || !dirtyUser) return;
         dirtyUser = false;
         final Map<String, Integer> snap = new HashMap<>(d.getUserCounts());
+        final String offs = d.offsetsToString();
         new Thread(new Runnable() { @Override public void run() {
             try (FileWriter w = new FileWriter(new File(getFilesDir(), "user_en.txt"))) {
                 for (Map.Entry<String, Integer> e : snap.entrySet()) if (!TextUtils.isEmpty(e.getKey())) w.write(e.getKey() + " " + e.getValue() + "\n");
             } catch (Exception ignored) { }
+            try (FileWriter w = new FileWriter(new File(getFilesDir(), "offsets.txt"))) { w.write(offs); } catch (Exception ignored) { }
         }}).start();
     }
 }

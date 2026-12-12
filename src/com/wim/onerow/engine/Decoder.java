@@ -29,7 +29,7 @@ public class Decoder {
     }
 
     // ---- 参数（经模拟测试调过）----
-    public float sigmaSingle = 0.9f;    // 单行：横向标准差（单位：字母格）
+    public float sigmaSingle = 1.2f;    // 单行：横向标准差（单位：字母格）
     public float sigmaFull = 0.55f;     // 全键盘
     public float freqWeight = 1.0f;     // 词频权重
     public float completionPenalty = 6.0f; // 未打完的词（补全）额外扣分
@@ -44,6 +44,14 @@ public class Decoder {
     private final float[][] posFull = new float[26][2];
 
     private final Map<String, Integer> userCounts = new HashMap<>();
+    private final Map<String, Integer> wordId = new HashMap<>();
+    // 二元模型：prevId -> 有序 nextId 数组 + 对应 log P(next|prev)
+    private volatile Map<Integer, int[]> biNext = new HashMap<>();
+    private volatile Map<Integer, float[]> biLogP = new HashMap<>();
+    public float biLambda = 0.5f;
+    // 点击偏差自校准（每个字母的平均偏移，单位：键位）
+    public final float[][] offX = new float[2][26], offY = new float[2][26];
+    public float calibRate = 0.06f;
     private final java.util.HashSet<String> keySet = new java.util.HashSet<>();
 
     public Decoder() {
@@ -77,7 +85,7 @@ public class Decoder {
         }
         n = ws.size(); words = new String[n]; keys = new byte[n][]; logP = new float[n];
         for (int i = 0; i < n; i++) {
-            String w = ws.get(i); words[i] = w;
+            String w = ws.get(i); words[i] = w; wordId.put(w, i);
             String k = w.replace("'", "");
             keySet.add(k);
             keys[i] = new byte[k.length()];
@@ -88,10 +96,83 @@ public class Decoder {
 
     public int size() { return n; }
 
-    public void setUserCounts(Map<String, Integer> m) { userCounts.clear(); userCounts.putAll(m); }
+    public void loadBigrams(InputStream in) throws IOException {
+        BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"));
+        Map<Integer, List<long[]>> tmp = new HashMap<>();
+        String line;
+        while ((line = br.readLine()) != null) {
+            int a = line.indexOf(' '), b = line.indexOf(' ', a + 1); if (a <= 0 || b <= a) continue;
+            Integer pi = wordId.get(line.substring(0, a)), ni = wordId.get(line.substring(a + 1, b));
+            if (pi == null || ni == null) continue;
+            List<long[]> l = tmp.get(pi); if (l == null) { l = new ArrayList<>(); tmp.put(pi, l); }
+            l.add(new long[]{ni, Long.parseLong(line.substring(b + 1).trim())});
+        }
+        Map<Integer, int[]> bn = new HashMap<>(); Map<Integer, float[]> bl = new HashMap<>();
+        for (Map.Entry<Integer, List<long[]>> e : tmp.entrySet()) {
+            List<long[]> l = e.getValue();
+            java.util.Collections.sort(l, new java.util.Comparator<long[]>() { public int compare(long[] x, long[] y) { return Long.compare(x[0], y[0]); } });
+            double tot = 0; for (long[] v : l) tot += v[1];
+            int[] ids = new int[l.size()]; float[] lp = new float[l.size()];
+            for (int i = 0; i < ids.length; i++) { ids[i] = (int) l.get(i)[0]; lp[i] = (float) Math.log(l.get(i)[1] / tot); }
+            bn.put(e.getKey(), ids); bl.put(e.getKey(), lp);
+        }
+        biLogP = bl; biNext = bn;
+    }
+
+    public boolean hasBigrams() { return !biNext.isEmpty(); }
+
+    /** 用户确认了一个词：用这次的点击位置更新该字母的偏移。 */
+    public void calibrate(int mode, List<Tap> taps, String word) {
+        String k = word.toLowerCase().replace("'", "");
+        if (k.length() != taps.size()) return;
+        float[][] pos = mode == MODE_SINGLE ? posSingle : posFull;
+        for (int i = 0; i < k.length(); i++) {
+            Tap t = taps.get(i); int c = k.charAt(i) - 'a';
+            if (t.exact != 0 || c < 0 || c >= 26) continue;
+            float dx = t.x - pos[c][0] - offX[mode][c];
+            offX[mode][c] = clamp(offX[mode][c] + calibRate * dx, 0.8f);
+            if (mode == MODE_FULL) {
+                float dy = t.y - pos[c][1] - offY[mode][c];
+                offY[mode][c] = clamp(offY[mode][c] + calibRate * dy, 0.5f);
+            }
+        }
+    }
+    private static float clamp(float v, float m) { return Math.max(-m, Math.min(m, v)); }
+
+    public String offsetsToString() {
+        StringBuilder sb = new StringBuilder();
+        for (int m = 0; m < 2; m++) for (int c = 0; c < 26; c++) sb.append(offX[m][c]).append(' ').append(offY[m][c]).append('\n');
+        return sb.toString();
+    }
+    public void offsetsFromString(String s) {
+        String[] ls = s.split("\n"); int i = 0;
+        for (int m = 0; m < 2; m++) for (int c = 0; c < 26; c++, i++) {
+            if (i >= ls.length) return;
+            String[] p = ls[i].trim().split(" "); if (p.length != 2) return;
+            try { offX[m][c] = Float.parseFloat(p[0]); offY[m][c] = Float.parseFloat(p[1]); } catch (NumberFormatException e) { return; }
+        }
+    }
+
+    public void setUserCounts(Map<String, Integer> m) {
+        userCounts.clear(); userCounts.putAll(m);
+        for (String w : m.keySet()) addWordIfNew(w);
+    }
+
+    /** 用户自己打出的新词加入词典（低基础词频，靠用户计数抬高）。 */
+    private void addWordIfNew(String w) {
+        if (wordId.containsKey(w) || !w.matches("[a-z]+('[a-z]+)?") || w.length() > 24) return;
+        if (n == words.length) {
+            int cap = n + 256;
+            words = java.util.Arrays.copyOf(words, cap); keys = java.util.Arrays.copyOf(keys, cap); logP = java.util.Arrays.copyOf(logP, cap);
+        }
+        String k = w.replace("'", "");
+        byte[] kb = new byte[k.length()]; for (int j = 0; j < k.length(); j++) kb[j] = (byte) (k.charAt(j) - 'a');
+        words[n] = w; keys[n] = kb; logP[n] = -16f; wordId.put(w, n); keySet.add(k); n++;
+    }
     public Map<String, Integer> getUserCounts() { return userCounts; }
     public void learn(String word) {
         String w = word.toLowerCase();
+        addWordIfNew(w);
         Integer c = userCounts.get(w); userCounts.put(w, c == null ? 1 : c + 1);
     }
 
@@ -116,7 +197,9 @@ public class Decoder {
     }
 
     /** 返回最可能的 k 个候选（小写，含撇号）。 */
-    public List<String> decode(int mode, List<Tap> taps, int k) {
+    public List<String> decode(int mode, List<Tap> taps, int k) { return decode(mode, taps, k, null); }
+
+    public List<String> decode(int mode, List<Tap> taps, int k, String prev) {
         int m = taps.size();
         List<String> out = new ArrayList<>();
         if (m == 0) return out;
@@ -129,18 +212,29 @@ public class Decoder {
             Tap t = taps.get(i);
             for (int c = 0; c < 26; c++) {
                 if (t.exact != 0) { lp[i][c] = (c == t.exact - 'a') ? 0f : -40f; continue; }
-                float dx = t.x - pos[c][0], dy = mode == MODE_SINGLE ? 0 : t.y - pos[c][1];
+                float dx = t.x - pos[c][0] - offX[mode][c], dy = mode == MODE_SINGLE ? 0 : t.y - pos[c][1] - offY[mode][c];
                 lp[i][c] = -(dx * dx + dy * dy) * inv;
             }
         }
+        int[] bIds = null; float[] bLp = null;
+        if (prev != null) { Integer pi = wordId.get(prev.toLowerCase()); if (pi != null) { Map<Integer, int[]> bn = biNext; Map<Integer, float[]> bl = biLogP; bIds = bn.get(pi); bLp = bl.get(pi); if (bLp == null) bIds = null; } }
+        final float lnL = (float) Math.log(biLambda), ln1L = (float) Math.log(1 - biLambda);
         int[] topIdx = new int[k * 3]; float[] topSc = new float[k * 3];
         int cnt = 0;
         float cutoff = -Float.MAX_VALUE;
-        for (int w = 0; w < n; w++) {
+        final int nn = n;
+        for (int w = 0; w < nn; w++) {
             byte[] kk = keys[w];
             if (kk.length < m) continue;
             if (kk.length > m && (m < 2 || kk.length > m + 6)) continue;
-            float s = freqWeight * logP[w];
+            float lm = logP[w];
+            if (bIds != null) {
+                float base = ln1L + lm;
+                int j = java.util.Arrays.binarySearch(bIds, w);
+                if (j >= 0) { float bi = lnL + bLp[j]; float mx = Math.max(bi, base); lm = mx + (float) Math.log(Math.exp(bi - mx) + Math.exp(base - mx)); }
+                else lm = base;
+            }
+            float s = freqWeight * lm;
             if (kk.length > m) s -= completionPenalty;
             Integer uc = userCounts.get(words[w]);
             if (uc != null) s += userWeight * (float) Math.log(1 + uc);
