@@ -1,4 +1,4 @@
-# minikb（minikb）
+# minikb
 
 向 Minuum 致敬的安卓单行输入法：字母压成一行，点个大概位置，靠解码器猜词。
 
