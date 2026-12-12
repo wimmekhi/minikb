@@ -28,7 +28,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     private final List<Character> nearest = new ArrayList<>();
     private int tapMode = Decoder.MODE_SINGLE;
     private List<String> cands = new ArrayList<>();
-    private boolean capFirst, allCaps, literalMode, lastAutoSpace, dirtyUser;
+    private boolean capFirst, allCaps, literalMode, exactFirst, lastAutoSpace, dirtyUser;
     private static final List<String> PUNCT = Arrays.asList(".", ",", "?");
     private volatile String loadError;
     private int selStart = -1, composeStart = -1, composeMax = 0;
@@ -73,16 +73,18 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         selStart = info.initialSelStart;
         int cls = info.inputType & InputType.TYPE_MASK_CLASS;
         int var = info.inputType & InputType.TYPE_MASK_VARIATION;
-        literalMode = false;
+        literalMode = false; exactFirst = false;
         int layout = KeyboardView.LAYOUT_SINGLE;
         if (cls == InputType.TYPE_CLASS_NUMBER || cls == InputType.TYPE_CLASS_PHONE || cls == InputType.TYPE_CLASS_DATETIME) {
             layout = KeyboardView.LAYOUT_SYMBOLS; literalMode = true;
         } else if (cls == InputType.TYPE_CLASS_TEXT && (var == InputType.TYPE_TEXT_VARIATION_PASSWORD
-                || var == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD || var == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
-                || var == InputType.TYPE_TEXT_VARIATION_URI || var == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-                || var == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS)) {
+                || var == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) {
             layout = KeyboardView.LAYOUT_FULL; literalMode = true;
+        } else if (cls == InputType.TYPE_CLASS_TEXT && (var == InputType.TYPE_TEXT_VARIATION_URI
+                || var == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS || var == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS)) {
+            exactFirst = true; // 网址/邮箱：照样给候选，但按键原样排第一
         }
+        // 注意：很多 App 用 VISIBLE_PASSWORD 或 NO_SUGGESTIONS 只是为了关掉系统联想，这里照常给候选
         DebugLog.d("startInput pkg=" + info.packageName + " type=0x" + Integer.toHexString(info.inputType) + " literal=" + literalMode + " view=" + (view != null) + " dec=" + (decoder != null));
         if (view != null) { view.setLayoutMode(layout); view.setShift(false, false); }
         updateAutoCaps();
@@ -243,12 +245,12 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         String lit = literalString();
         boolean allExact = true;
         for (Decoder.Tap t : taps) if (t.exact == 0) { allExact = false; break; }
-        if (allExact || (tapMode == Decoder.MODE_FULL && d.isWord(lit))) {
+        if (allExact || (exactFirst && tapMode == Decoder.MODE_FULL) || (tapMode == Decoder.MODE_FULL && d.isWord(lit))) {
             res.remove(lit); res.add(0, lit);
         } else if (tapMode == Decoder.MODE_FULL && !res.contains(lit)) {
             if (res.size() >= 3) res.add(2, lit); else res.add(lit);
         }
-        if (!res.contains(lit)) res.add(lit); // 字面串放最后，打生词时可选
+        if (!res.contains(lit)) { if (exactFirst && res.size() >= 1) res.add(1, lit); else res.add(lit); } // 网址框把原样串放第二，其它放最后
         while (res.size() > N_CANDS) res.remove(res.size() - 1);
         cands = res;
         DebugLog.d("decode " + literalString() + " prev=" + prevWord + " -> " + (cands.size() > 4 ? cands.subList(0, 4) : cands));
@@ -307,7 +309,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
 
     private void showCands() {
         if (view == null) { DebugLog.d("showCands: view null"); return; }
-        view.setBarNote(loadError != null ? "词库加载失败：" + loadError : (decoder == null && !literalMode ? "词库加载中…" : null));
+        view.setBarNote(loadError != null ? "词库加载失败：" + loadError : (literalMode ? "逐字输入（密码 / 数字框）" : decoder == null ? "词库加载中…" : null));
         if (taps.isEmpty()) view.setCandidates(literalMode ? new ArrayList<String>() : PUNCT);
         else {
             List<String> d = new ArrayList<>();

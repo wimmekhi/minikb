@@ -30,7 +30,7 @@ public class SetupActivity extends Activity {
         sv.addView(ll);
 
         TextView t = tv("一行键盘", 28); t.setTextColor(Color.WHITE); ll.addView(t);
-        ll.addView(tv("向 Minuum 致敬的单行输入法 · v0.2.1 英文版", 14));
+        ll.addView(tv("向 Minuum 致敬的单行输入法 · v0.2.2 英文版", 14));
         status = tv("", 15); status.setPadding(0, (int) (16 * dp), 0, (int) (8 * dp)); ll.addView(status);
 
         Button b1 = new Button(this); b1.setText("① 在系统设置里启用「一行键盘」");
@@ -52,7 +52,7 @@ public class SetupActivity extends Activity {
                 + "• 上滑：展开全键盘；全键盘下滑：回到单行；单行下滑：收起键盘\n"
                 + "• 候选栏左边按钮切换单行/全键；▾ 展开更多候选；⌫ 可长按连删；⏎ 回车\n"
                 + "• 没在打字时，候选栏是 . , ? 快捷标点；双击空格 = 句号\n"
-                + "• 密码、邮箱、网址框自动用全键盘逐字输入\n"
+                + "• 密码、数字框自动逐字输入；网址/邮箱框按键原样排第一候选\n"
                 + "• 你选过的词会被记住，越用越准（只存在手机本地）", 15);
         help.setPadding(0, (int) (20 * dp), 0, 0);
         ll.addView(help);
