@@ -1,0 +1,293 @@
+package com.wim.onerow.ime;
+
+import android.inputmethodservice.InputMethodService;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+
+import com.wim.onerow.engine.Decoder;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+public class OneRowIME extends InputMethodService implements KeyboardView.Listener {
+
+    private volatile Decoder decoder;
+    private KeyboardView view;
+    private final List<Decoder.Tap> taps = new ArrayList<>();
+    private final List<Character> nearest = new ArrayList<>();
+    private int tapMode = Decoder.MODE_SINGLE;
+    private List<String> cands = new ArrayList<>();
+    private boolean capFirst, allCaps, literalMode, lastAutoSpace, dirtyUser;
+    private static final List<String> PUNCT = Arrays.asList(".", ",", "?");
+
+    @Override public void onCreate() {
+        super.onCreate();
+        new Thread(new Runnable() { @Override public void run() {
+            try {
+                Decoder d = new Decoder();
+                d.load(getAssets().open("en_dict.txt"));
+                d.setUserCounts(loadUser());
+                decoder = d;
+            } catch (Exception e) { e.printStackTrace(); }
+        }}).start();
+    }
+
+    @Override public View onCreateInputView() {
+        view = new KeyboardView(this, this);
+        return view;
+    }
+
+    @Override public void onStartInputView(EditorInfo info, boolean restarting) {
+        super.onStartInputView(info, restarting);
+        resetComposing();
+        lastAutoSpace = false;
+        int cls = info.inputType & InputType.TYPE_MASK_CLASS;
+        int var = info.inputType & InputType.TYPE_MASK_VARIATION;
+        literalMode = false;
+        int layout = KeyboardView.LAYOUT_SINGLE;
+        if (cls == InputType.TYPE_CLASS_NUMBER || cls == InputType.TYPE_CLASS_PHONE || cls == InputType.TYPE_CLASS_DATETIME) {
+            layout = KeyboardView.LAYOUT_SYMBOLS; literalMode = true;
+        } else if (cls == InputType.TYPE_CLASS_TEXT && (var == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                || var == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD || var == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                || var == InputType.TYPE_TEXT_VARIATION_URI || var == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                || var == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS)) {
+            layout = KeyboardView.LAYOUT_FULL; literalMode = true;
+        }
+        if (view != null) { view.setLayoutMode(layout); view.setShift(false, false); }
+        updateAutoCaps();
+        showCands();
+    }
+
+    @Override public void onFinishInputView(boolean finishingInput) {
+        super.onFinishInputView(finishingInput);
+        saveUser();
+    }
+
+    @Override public void onUpdateSelection(int oss, int ose, int nss, int nse, int cs, int ce) {
+        super.onUpdateSelection(oss, ose, nss, nse, cs, ce);
+        if (!taps.isEmpty() && (ce == -1 || nss != ce || nse != ce)) {
+            InputConnection ic = getCurrentInputConnection();
+            resetComposing();
+            if (ic != null) ic.finishComposingText();
+            showCands();
+        }
+    }
+
+    // ---------------- 键盘回调 ----------------
+    @Override public void onTap(Decoder.Tap tap, char near, int mode) {
+        InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
+        if (literalMode || decoder == null) {
+            commitWithCase(ic, String.valueOf(near));
+            return;
+        }
+        if (!taps.isEmpty() && mode != tapMode) commitTop(false);
+        if (taps.isEmpty()) {
+            tapMode = mode;
+            allCaps = view != null && view.isCapsLock();
+            capFirst = allCaps || (view != null && view.isShift()) || autoCapsHere();
+            if (view != null) view.consumeShift();
+        }
+        lastAutoSpace = false;
+        taps.add(tap); nearest.add(near);
+        redecode();
+    }
+
+    @Override public void onSpace() {
+        InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
+        if (!taps.isEmpty()) { commitTop(true); return; }
+        // 双击空格 → 句号
+        if (lastAutoSpace) {
+            CharSequence before = ic.getTextBeforeCursor(2, 0);
+            if (before != null && before.length() == 2 && before.charAt(1) == ' ' && Character.isLetterOrDigit(before.charAt(0))) {
+                ic.deleteSurroundingText(1, 0); ic.commitText(". ", 1); lastAutoSpace = true; updateAutoCaps(); return;
+            }
+        }
+        ic.commitText(" ", 1); lastAutoSpace = true; updateAutoCaps();
+    }
+
+    @Override public void onBackspace() {
+        InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
+        lastAutoSpace = false;
+        if (!taps.isEmpty()) {
+            taps.remove(taps.size() - 1); nearest.remove(nearest.size() - 1);
+            if (taps.isEmpty()) { ic.setComposingText("", 1); ic.finishComposingText(); resetComposing(); showCands(); }
+            else redecode();
+            return;
+        }
+        CharSequence sel = ic.getSelectedText(0);
+        if (sel != null && sel.length() > 0) ic.commitText("", 1);
+        else ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
+        if (sel == null || sel.length() == 0) ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL));
+        updateAutoCaps();
+    }
+
+    @Override public void onDeleteWord() {
+        InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
+        lastAutoSpace = false;
+        if (!taps.isEmpty()) { ic.setComposingText("", 1); ic.finishComposingText(); resetComposing(); showCands(); return; }
+        CharSequence b = ic.getTextBeforeCursor(64, 0);
+        if (b == null || b.length() == 0) return;
+        int i = b.length();
+        while (i > 0 && Character.isWhitespace(b.charAt(i - 1))) i--;
+        while (i > 0 && !Character.isWhitespace(b.charAt(i - 1))) i--;
+        ic.deleteSurroundingText(b.length() - i, 0);
+        updateAutoCaps();
+    }
+
+    @Override public void onEnter() {
+        InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
+        if (!taps.isEmpty()) commitTop(false);
+        lastAutoSpace = false;
+        EditorInfo ei = getCurrentInputEditorInfo();
+        int action = ei == null ? EditorInfo.IME_ACTION_NONE : ei.imeOptions & EditorInfo.IME_MASK_ACTION;
+        boolean multiLine = ei != null && (ei.inputType & InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
+        boolean noEnterAction = ei != null && (ei.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
+        if (!multiLine && !noEnterAction && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+            ic.performEditorAction(action);
+        } else {
+            ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+            ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
+        }
+        updateAutoCaps();
+    }
+
+    @Override public void onCandidate(int index) {
+        InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
+        if (taps.isEmpty()) {
+            if (index < PUNCT.size()) onSymbol(PUNCT.get(index));
+            return;
+        }
+        if (index >= cands.size()) return;
+        String w = cands.get(index);
+        if (decoder != null) { decoder.learn(w); dirtyUser = true; }
+        ic.commitText(display(w) + " ", 1);
+        resetComposing(); lastAutoSpace = true; updateAutoCaps(); showCands();
+    }
+
+    @Override public void onSymbol(String s) {
+        InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
+        if (!taps.isEmpty()) commitTop(false);
+        boolean smart = ".,?!:;".contains(s);
+        if (smart && lastAutoSpace) {
+            CharSequence b = ic.getTextBeforeCursor(1, 0);
+            if (b != null && b.length() == 1 && b.charAt(0) == ' ') ic.deleteSurroundingText(1, 0);
+        }
+        if (smart && !literalMode) { ic.commitText(s + " ", 1); lastAutoSpace = true; }
+        else { ic.commitText(s, 1); lastAutoSpace = false; }
+        updateAutoCaps();
+    }
+
+    @Override public void onModeChanged(int layout) {
+        if (!taps.isEmpty()) commitTop(false);
+        updateAutoCaps();
+    }
+
+    @Override public void onShift() { }
+
+    @Override public void onHide() { requestHideSelf(0); }
+
+    // ---------------- 内部 ----------------
+    private void redecode() {
+        Decoder d = decoder;
+        List<String> res = d.decode(tapMode, taps, 3);
+        String lit = literalString();
+        boolean allExact = true;
+        for (Decoder.Tap t : taps) if (t.exact == 0) { allExact = false; break; }
+        if (allExact || (tapMode == Decoder.MODE_FULL && d.isWord(lit))) {
+            res.remove(lit); res.add(0, lit);
+        } else if (tapMode == Decoder.MODE_FULL && !res.contains(lit)) {
+            if (res.size() >= 3) res.set(2, lit); else res.add(lit);
+        }
+        if (res.isEmpty()) res.add(lit);
+        while (res.size() > 3) res.remove(res.size() - 1);
+        cands = res;
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null) ic.setComposingText(display(cands.get(0)), 1);
+        showCands();
+    }
+
+    private String literalString() {
+        StringBuilder sb = new StringBuilder();
+        for (char c : nearest) sb.append(c);
+        return sb.toString();
+    }
+
+    private void commitTop(boolean addSpace) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || cands.isEmpty()) { resetComposing(); return; }
+        String w = cands.get(0);
+        if (decoder != null) { decoder.learn(w); dirtyUser = true; }
+        ic.commitText(display(w) + (addSpace ? " " : ""), 1);
+        lastAutoSpace = addSpace;
+        resetComposing(); updateAutoCaps(); showCands();
+    }
+
+    private String display(String w) {
+        if (allCaps) return w.toUpperCase();
+        if (w.equals("i") || w.startsWith("i'")) return "I" + w.substring(1);
+        if (capFirst && w.length() > 0) return Character.toUpperCase(w.charAt(0)) + w.substring(1);
+        return w;
+    }
+
+    private void commitWithCase(InputConnection ic, String s) {
+        boolean up = view != null && (view.isShift() || view.isCapsLock());
+        ic.commitText(up ? s.toUpperCase() : s, 1);
+        if (view != null) view.consumeShift();
+    }
+
+    private void resetComposing() { taps.clear(); nearest.clear(); cands = new ArrayList<>(); capFirst = allCaps = false; }
+
+    private void showCands() {
+        if (view == null) return;
+        if (taps.isEmpty()) view.setCandidates(literalMode ? new ArrayList<String>() : PUNCT);
+        else {
+            List<String> d = new ArrayList<>();
+            for (String w : cands) d.add(display(w));
+            view.setCandidates(d);
+        }
+    }
+
+    private boolean autoCapsHere() {
+        InputConnection ic = getCurrentInputConnection();
+        EditorInfo ei = getCurrentInputEditorInfo();
+        if (ic == null || ei == null || ei.inputType == InputType.TYPE_NULL) return false;
+        return ic.getCursorCapsMode(ei.inputType) != 0;
+    }
+
+    private void updateAutoCaps() {
+        if (view == null || literalMode) return;
+        if (!view.isCapsLock()) view.setShift(autoCapsHere(), false);
+    }
+
+    private Map<String, Integer> loadUser() {
+        Map<String, Integer> m = new HashMap<>();
+        File f = new File(getFilesDir(), "user_en.txt");
+        if (!f.exists()) return m;
+        try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+            String l; while ((l = br.readLine()) != null) { String[] p = l.split(" "); if (p.length == 2) m.put(p[0], Integer.parseInt(p[1])); }
+        } catch (Exception ignored) { }
+        return m;
+    }
+
+    private void saveUser() {
+        final Decoder d = decoder; if (d == null || !dirtyUser) return;
+        dirtyUser = false;
+        final Map<String, Integer> snap = new HashMap<>(d.getUserCounts());
+        new Thread(new Runnable() { @Override public void run() {
+            try (FileWriter w = new FileWriter(new File(getFilesDir(), "user_en.txt"))) {
+                for (Map.Entry<String, Integer> e : snap.entrySet()) if (!TextUtils.isEmpty(e.getKey())) w.write(e.getKey() + " " + e.getValue() + "\n");
+            } catch (Exception ignored) { }
+        }}).start();
+    }
+}
