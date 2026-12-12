@@ -16,7 +16,12 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 public class SetupActivity extends Activity {
-    private TextView status, diag;
+    private TextView status, diag, updStatus;
+    private Updater updater;
+
+    private String verName() { try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception e) { return "?"; } }
+
+    @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); String r = Updater.handleStatus(this, i); if (r != null && updStatus != null) updStatus.setText(r); }
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -29,9 +34,23 @@ public class SetupActivity extends Activity {
         ll.setPadding(pad, (int) (48 * dp), pad, pad);
         sv.addView(ll);
 
-        TextView t = tv("一行键盘", 28); t.setTextColor(Color.WHITE); ll.addView(t);
-        ll.addView(tv("向 Minuum 致敬的单行输入法 · v0.2.2 英文版", 14));
+        TextView t = tv("minikb", 28); t.setTextColor(Color.WHITE); ll.addView(t);
+        ll.addView(tv("向 Minuum 致敬的单行输入法 · v" + verName() + " · 中文拼音 + 英文", 14));
         status = tv("", 15); status.setPadding(0, (int) (16 * dp), 0, (int) (8 * dp)); ll.addView(status);
+
+        Button bu = new Button(this); bu.setText("检查更新");
+        updStatus = tv("", 13);
+        final Updater up = new Updater(this, new Updater.UI() {
+            public void status(String s) { updStatus.setText(s); }
+            public void found(final org.json.JSONObject info, String notes) {
+                new android.app.AlertDialog.Builder(SetupActivity.this).setTitle("新版 " + info.optString("versionName"))
+                        .setMessage(notes).setPositiveButton("下载安装", new android.content.DialogInterface.OnClickListener() {
+                            public void onClick(android.content.DialogInterface d, int w) { updater.downloadAndInstall(info); } })
+                        .setNegativeButton("以后", null).show();
+            }
+        });
+        updater = up;
+        bu.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { up.check(); } });
 
         Button b1 = new Button(this); b1.setText("① 在系统设置里启用「一行键盘」");
         b1.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)); } });
@@ -40,11 +59,14 @@ public class SetupActivity extends Activity {
         b2.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE)).showInputMethodPicker(); } });
         ll.addView(b2);
+        ll.addView(bu); ll.addView(updStatus);
 
         EditText et = new EditText(this); et.setHint("在这里试打字"); et.setTextColor(Color.WHITE); et.setHintTextColor(0xFF777A85);
         et.setMinLines(3); ll.addView(et);
 
         TextView help = tv("用法\n"
+                + "• 候选栏最左「中/英」切换中文拼音和英文；中文下照样模糊点，整句拼音会自动切词，点候选可以一个词一个词上屏\n"
+                + "• 中文模式：右滑/空格 = 上屏第一候选；回车 = 上屏原字母；展开区第一个是英文词，中英混输用\n"
                 + "• 单行：随便点大概位置，靠候选猜词；第一候选会直接显示在输入框里\n"
                 + "• 右滑：空格（并上屏第一候选）\n"
                 + "• 左滑：删一个字母；左长滑：删整个词\n"

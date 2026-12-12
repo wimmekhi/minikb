@@ -30,6 +30,7 @@ public class KeyboardView extends View {
         void onModeChanged(int layout);
         void onShift();
         void onHide();
+        void onLangToggle();
     }
 
     public static final int LAYOUT_SINGLE = 0, LAYOUT_FULL = 1, LAYOUT_SYMBOLS = 2;
@@ -40,7 +41,7 @@ public class KeyboardView extends View {
     private final Listener listener;
     private int layout = LAYOUT_SINGLE;
     private List<String> candidates = new ArrayList<>();
-    private boolean shift, capsLock, expanded;
+    private boolean shift, capsLock, expanded, zh;
     private String barNote; // 非空时在候选栏显示提示（如 词库加载中）
 
     private final Paint bg = new Paint(), keyBg = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG),
@@ -96,6 +97,7 @@ public class KeyboardView extends View {
     public void setCandidates(List<String> c) { candidates = c; if (c.size() <= 3 && expanded) { expanded = false; requestLayout(); } invalidate(); }
     public void setBarNote(String n) { barNote = n; invalidate(); }
     private float expandH() { return 3 * 48 * dp; }
+    public void setZh(boolean z) { zh = z; invalidate(); }
     public void setShift(boolean s, boolean lock) { shift = s; capsLock = lock; invalidate(); }
 
     @Override protected void onMeasure(int w, int h) {
@@ -116,18 +118,19 @@ public class KeyboardView extends View {
         else if (layout == LAYOUT_SINGLE) drawStrip(c, W); else drawFull(c, W);
     }
 
-    private float barBtnW() { return 46 * dp; }
+    private float barBtnW() { return 40 * dp; }
 
     private void drawBar(Canvas c, int W) {
         float b = barBtnW();
         text.setTextSize(15 * dp); sub.setTextSize(14 * dp);
         float cy = candH / 2 + 5 * dp;
-        c.drawText(layout == LAYOUT_SINGLE ? "全键" : "单行", b / 2, cy, sub);
+        text.setFakeBoldText(true); c.drawText(zh ? "中" : "英", b / 2, cy, text); text.setFakeBoldText(false);
+        c.drawText(layout == LAYOUT_SINGLE ? "全键" : "单行", b * 1.5f, cy, sub);
         c.drawText("⌫", W - b * 1.5f, cy, text);
         c.drawText("⏎", W - b / 2, cy, text);
         boolean more = candidates.size() > 3;
         c.drawText(expanded ? "▴" : "▾", W - b * 2.5f, cy, more ? text : line);
-        float x0 = b, x1 = W - 3 * b, cw = (x1 - x0) / 3;
+        float x0 = 2 * b, x1 = W - 3 * b, cw = (x1 - x0) / 3;
         if (barNote != null) { sub.setTextSize(13 * dp); c.drawText(barNote, (x0 + x1) / 2, cy, sub); c.drawRect(0, candH - dp, W, candH, line); return; }
         List<String> show = candidates;
         for (int i = 0; i < 3; i++) {
@@ -303,6 +306,8 @@ public class KeyboardView extends View {
         int W = getWidth(); float b = barBtnW();
         tick();
         if (x < b) {
+            listener.onLangToggle();
+        } else if (x < 2 * b) {
             int nl = layout == LAYOUT_SINGLE ? LAYOUT_FULL : LAYOUT_SINGLE;
             setLayoutMode(nl); listener.onModeChanged(nl);
         } else if (x > W - b) listener.onEnter();
@@ -311,7 +316,7 @@ public class KeyboardView extends View {
             if (candidates.size() > 3 || expanded) { expanded = !expanded; requestLayout(); invalidate(); }
         } else {
             if (barNote != null) return;
-            int i = (int) ((x - b) / ((W - 4 * b) / 3));
+            int i = (int) ((x - 2 * b) / ((W - 5 * b) / 3));
             listener.onCandidate(Math.max(0, Math.min(2, i)));
         }
     }

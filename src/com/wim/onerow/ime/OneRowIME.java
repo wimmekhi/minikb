@@ -9,6 +9,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 
 import com.wim.onerow.engine.Decoder;
+import com.wim.onerow.engine.PinyinDecoder;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -31,12 +32,19 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     private boolean capFirst, allCaps, literalMode, exactFirst, lastAutoSpace, dirtyUser;
     private static final List<String> PUNCT = Arrays.asList(".", ",", "?");
     private volatile String loadError;
-    private int selStart = -1, composeStart = -1, composeMax = 0;
+    private int selStart = -1, composeStart = -1, composeMax = 0, lastCompLen = -1;
     private String prevWord;
     private static final int N_CANDS = 12;
+    private static final List<String> PUNCT_ZH = Arrays.asList("，", "。", "？");
+    private volatile PinyinDecoder pinyin;
+    private boolean zh = true, dirtyZh;
+    private int zhCtx = -1;
+    private static class Item { String disp, commit, letters; int consumed; boolean en; }
+    private List<Item> zitems = new ArrayList<>();
 
     @Override public void onCreate() {
         super.onCreate();
+        zh = getSharedPreferences("kb", MODE_PRIVATE).getBoolean("zh", true);
         DebugLog.init(getFilesDir());
         DebugLog.d("onCreate v" + versionName());
         new Thread(new Runnable() { @Override public void run() {
@@ -49,6 +57,17 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
                 loadOffsets(d);
                 decoder = d;
                 if (view != null) view.post(new Runnable() { public void run() { if (!taps.isEmpty()) redecode(); else showCands(); } });
+                try {
+                    long t2 = System.currentTimeMillis();
+                    PinyinDecoder z = new PinyinDecoder();
+                    z.load(getAssets().open("zh_dict.txt"));
+                    z.setUserCounts(loadCounts("user_zh.txt", "\t"));
+                    pinyin = z;
+                    DebugLog.d("zh dict " + z.size() + " in " + (System.currentTimeMillis() - t2) + "ms");
+                    if (view != null) view.post(new Runnable() { public void run() { if (!taps.isEmpty()) redecode(); else showCands(); } });
+                    z.loadBigrams(getAssets().open("zh_bigram.txt"));
+                    DebugLog.d("zh bigram done " + (System.currentTimeMillis() - t2) + "ms");
+                } catch (Throwable e) { loadError = "中文 " + e; DebugLog.d("zh FAIL " + e); }
                 try { long t1 = System.currentTimeMillis(); d.loadBigrams(getAssets().open("en_bigram.txt")); DebugLog.d("bigram loaded in " + (System.currentTimeMillis() - t1) + "ms"); }
                 catch (Throwable e) { DebugLog.d("bigram FAIL " + e); }
             } catch (Throwable e) {
@@ -61,6 +80,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
 
     @Override public View onCreateInputView() {
         view = new KeyboardView(this, this);
+        view.setZh(zh);
         DebugLog.d("onCreateInputView");
         showCands();
         return view;
@@ -69,6 +89,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     @Override public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
         resetComposing();
+        zhCtx = -1;
         lastAutoSpace = false;
         selStart = info.initialSelStart;
         int cls = info.inputType & InputType.TYPE_MASK_CLASS;
@@ -100,12 +121,12 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         super.onUpdateSelection(oss, ose, nss, nse, cs, ce);
         selStart = nss;
         if (taps.isEmpty()) return;
-        if (cs >= 0 && composeStart < 0) composeStart = cs;
+        if (cs >= 0 && composeStart < 0 && ce - cs == lastCompLen) composeStart = cs;
         boolean moved = nss != nse || (composeStart >= 0 && (nss < composeStart || nss > composeStart + composeMax));
         DebugLog.d("sel " + nss + "," + nse + " cand " + cs + "," + ce + " start=" + composeStart + " max=" + composeMax + (moved ? " RESET" : ""));
         if (moved) {
             InputConnection ic = getCurrentInputConnection();
-            resetComposing();
+            resetComposing(); zhCtx = -1;
             if (ic != null) ic.finishComposingText();
             showCands();
         }
@@ -128,7 +149,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
             composeMax = 0;
             prevWord = prevWordOf(before);
             allCaps = view != null && view.isCapsLock();
-            capFirst = allCaps || (view != null && view.isShift()) || autoCapsHere();
+            capFirst = !zhActive() && (allCaps || (view != null && view.isShift()) || autoCapsHere());
             if (view != null) view.consumeShift();
         }
         lastAutoSpace = false;
@@ -139,6 +160,8 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     @Override public void onSpace() {
         InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
         if (!taps.isEmpty()) { commitTop(true); return; }
+        zhCtx = -1;
+        if (zhActive()) { ic.commitText(" ", 1); lastAutoSpace = false; return; }
         // 双击空格 → 句号
         if (lastAutoSpace) {
             CharSequence before = ic.getTextBeforeCursor(2, 0);
@@ -180,8 +203,11 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
 
     @Override public void onEnter() {
         InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
-        if (!taps.isEmpty()) commitTop(false);
-        lastAutoSpace = false;
+        if (!taps.isEmpty()) {
+            if (zhActive()) { ic.commitText(literalString(), 1); resetComposing(); showCands(); return; }
+            commitTop(false);
+        }
+        lastAutoSpace = false; zhCtx = -1;
         EditorInfo ei = getCurrentInputEditorInfo();
         int action = ei == null ? EditorInfo.IME_ACTION_NONE : ei.imeOptions & EditorInfo.IME_MASK_ACTION;
         boolean multiLine = ei != null && (ei.inputType & InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
@@ -198,9 +224,11 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     @Override public void onCandidate(int index) {
         InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
         if (taps.isEmpty()) {
-            if (index < PUNCT.size()) onSymbol(PUNCT.get(index));
+            List<String> pu = zhActive() ? PUNCT_ZH : PUNCT;
+            if (index < pu.size()) onSymbol(pu.get(index));
             return;
         }
+        if (zhActive()) { commitZh(index); return; }
         if (index >= cands.size()) return;
         String w = cands.get(index);
         learnWord(w);
@@ -211,6 +239,11 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     @Override public void onSymbol(String s) {
         InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
         if (!taps.isEmpty()) commitTop(false);
+        zhCtx = -1;
+        if (zhActive()) {
+            String fw = toFullWidth(s);
+            ic.commitText(fw, 1); lastAutoSpace = false; return;
+        }
         boolean smart = ".,?!:;".contains(s);
         if (smart && lastAutoSpace) {
             CharSequence b = ic.getTextBeforeCursor(1, 0);
@@ -230,14 +263,76 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
 
     @Override public void onHide() { requestHideSelf(0); }
 
+    @Override public void onLangToggle() {
+        if (!taps.isEmpty()) commitTop(false);
+        zh = !zh; zhCtx = -1;
+        getSharedPreferences("kb", MODE_PRIVATE).edit().putBoolean("zh", zh).apply();
+        if (view != null) { view.setZh(zh); if (zh) view.setShift(false, false); }
+        updateAutoCaps(); showCands();
+    }
+
+    private boolean zhActive() { return zh && !literalMode; }
+
+    private static String toFullWidth(String s) {
+        switch (s) {
+            case ",": return "，"; case ".": return "。"; case "?": return "？"; case "!": return "！";
+            case ":": return "："; case ";": return "；"; case "(": return "（"; case ")": return "）";
+            default: return s;
+        }
+    }
+
+    private void redecodeZh() {
+        PinyinDecoder z = pinyin; Decoder d = decoder;
+        InputConnection ic = getCurrentInputConnection();
+        zitems = new ArrayList<>();
+        String lit = literalString();
+        if (z == null || d == null) {
+            Item it = new Item(); it.disp = it.commit = it.letters = lit; it.consumed = taps.size(); zitems.add(it);
+            if (ic != null) { ic.setComposingText(lit, 1); composeMax = Math.max(composeMax, lit.length()); lastCompLen = lit.length(); }
+            showCands(); return;
+        }
+        float[][] lp = d.tapLogLik(tapMode, taps);
+        List<PinyinDecoder.Cand> cs = z.decode(lp, N_CANDS, zhCtx);
+        for (PinyinDecoder.Cand c : cs) { Item it = new Item(); it.disp = it.commit = c.text; it.letters = c.letters(); it.consumed = c.consumed; zitems.add(it); }
+        // 中英混输：英文最佳词放在展开区第一个
+        List<String> en = d.decode(tapMode, taps, 1, null);
+        if (!en.isEmpty()) {
+            Item it = new Item(); it.disp = it.commit = en.get(0); it.letters = en.get(0).replace("'", ""); it.consumed = taps.size(); it.en = true;
+            zitems.add(Math.min(3, zitems.size()), it);
+        }
+        Item li = new Item(); li.disp = li.commit = li.letters = lit; li.consumed = taps.size(); li.en = true; zitems.add(li);
+        while (zitems.size() > N_CANDS) zitems.remove(zitems.size() - 2);
+        String comp = cs.isEmpty() ? lit : (cs.get(0).consumed == taps.size() ? cs.get(0).pinyin : lit);
+        DebugLog.d("zh " + lit + " -> " + comp + " " + (cs.size() > 3 ? cs.subList(0, 3).size() : cs.size()) + " first=" + (cs.isEmpty() ? "" : cs.get(0).text));
+        if (ic != null) { ic.setComposingText(comp, 1); composeMax = Math.max(composeMax, comp.length()); lastCompLen = comp.length(); }
+        showCands();
+    }
+
+    private void commitZh(int index) {
+        InputConnection ic = getCurrentInputConnection(); if (ic == null || index >= zitems.size()) return;
+        Item it = zitems.get(index);
+        int k = Math.min(it.consumed, taps.size());
+        Decoder d = decoder; PinyinDecoder z = pinyin;
+        if (d != null && it.letters.length() == k) d.calibrate(tapMode, new ArrayList<>(taps.subList(0, k)), it.letters);
+        if (z != null && !it.en) { z.learn(it.commit); dirtyZh = true; zhCtx = z.textIdOf(it.commit); } else zhCtx = -1;
+        if (it.en && d != null && index < zitems.size() - 1) { d.learn(it.commit); dirtyUser = true; }
+        ic.commitText(it.commit, 1);
+        dirtyUser = true;
+        if (k >= taps.size()) { resetComposing(); showCands(); return; }
+        for (int i = 0; i < k; i++) { taps.remove(0); nearest.remove(0); }
+        composeStart = -1; composeMax = 0;
+        redecodeZh();
+    }
+
     // ---------------- 内部 ----------------
     private void redecode() {
+        if (zhActive()) { redecodeZh(); return; }
         Decoder d = decoder;
         InputConnection ic0 = getCurrentInputConnection();
         if (d == null) {
             String lit = literalString();
             cands = new ArrayList<>(); cands.add(lit);
-            if (ic0 != null) { ic0.setComposingText(display(lit), 1); composeMax = Math.max(composeMax, lit.length()); }
+            if (ic0 != null) { ic0.setComposingText(display(lit), 1); composeMax = Math.max(composeMax, lit.length()); lastCompLen = lit.length(); }
             showCands();
             return;
         }
@@ -255,7 +350,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         cands = res;
         DebugLog.d("decode " + literalString() + " prev=" + prevWord + " -> " + (cands.size() > 4 ? cands.subList(0, 4) : cands));
         InputConnection ic = getCurrentInputConnection();
-        if (ic != null) { String t = display(cands.get(0)); ic.setComposingText(t, 1); composeMax = Math.max(composeMax, t.length()); }
+        if (ic != null) { String t = display(cands.get(0)); ic.setComposingText(t, 1); composeMax = Math.max(composeMax, t.length()); lastCompLen = t.length(); }
         showCands();
     }
 
@@ -283,6 +378,11 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     }
 
     private void commitTop(boolean addSpace) {
+        if (zhActive()) {
+            for (int guard = 0; guard < 30 && !taps.isEmpty() && !zitems.isEmpty(); guard++) commitZh(0);
+            if (!taps.isEmpty()) { InputConnection ic = getCurrentInputConnection(); if (ic != null) ic.finishComposingText(); resetComposing(); showCands(); }
+            return;
+        }
         InputConnection ic = getCurrentInputConnection();
         if (ic == null || cands.isEmpty()) { resetComposing(); return; }
         String w = cands.get(0);
@@ -305,13 +405,17 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         if (view != null) view.consumeShift();
     }
 
-    private void resetComposing() { taps.clear(); nearest.clear(); cands = new ArrayList<>(); capFirst = allCaps = false; composeStart = -1; composeMax = 0; }
+    private void resetComposing() { taps.clear(); nearest.clear(); cands = new ArrayList<>(); zitems = new ArrayList<>(); capFirst = allCaps = false; composeStart = -1; composeMax = 0; }
 
     private void showCands() {
         if (view == null) { DebugLog.d("showCands: view null"); return; }
-        view.setBarNote(loadError != null ? "词库加载失败：" + loadError : (literalMode ? "逐字输入（密码 / 数字框）" : decoder == null ? "词库加载中…" : null));
-        if (taps.isEmpty()) view.setCandidates(literalMode ? new ArrayList<String>() : PUNCT);
-        else {
+        view.setBarNote(loadError != null ? "词库加载失败：" + loadError : (literalMode ? "逐字输入（密码 / 数字框）" : decoder == null ? "词库加载中…" : (zh && pinyin == null) ? "中文词库加载中…" : null));
+        if (taps.isEmpty()) view.setCandidates(literalMode ? new ArrayList<String>() : zhActive() ? PUNCT_ZH : PUNCT);
+        else if (zhActive()) {
+            List<String> d = new ArrayList<>();
+            for (Item it : zitems) d.add(it.disp);
+            view.setCandidates(d);
+        } else {
             List<String> d = new ArrayList<>();
             for (String w : cands) d.add(display(w));
             view.setCandidates(d);
@@ -327,6 +431,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
 
     private void updateAutoCaps() {
         if (view == null || literalMode) return;
+        if (zh) { if (!view.isCapsLock()) view.setShift(false, false); return; }
         if (!view.isCapsLock()) view.setShift(autoCapsHere(), false);
     }
 
@@ -342,6 +447,16 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         } catch (Exception ignored) { }
     }
 
+    private Map<String, Integer> loadCounts(String name, String sep) {
+        Map<String, Integer> m = new HashMap<>();
+        File f = new File(getFilesDir(), name);
+        if (!f.exists()) return m;
+        try (BufferedReader br = new BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"))) {
+            String l; while ((l = br.readLine()) != null) { String[] p = l.split(sep); if (p.length == 2) try { m.put(p[0], Integer.parseInt(p[1])); } catch (NumberFormatException ignored) { } }
+        } catch (Exception ignored) { }
+        return m;
+    }
+
     private Map<String, Integer> loadUser() {
         Map<String, Integer> m = new HashMap<>();
         File f = new File(getFilesDir(), "user_en.txt");
@@ -353,6 +468,16 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     }
 
     private void saveUser() {
+        final PinyinDecoder z = pinyin;
+        if (z != null && dirtyZh) {
+            dirtyZh = false;
+            final Map<String, Integer> zs = new HashMap<>(z.getUserCounts());
+            new Thread(new Runnable() { @Override public void run() {
+                try (java.io.Writer w = new java.io.OutputStreamWriter(new java.io.FileOutputStream(new File(getFilesDir(), "user_zh.txt")), "UTF-8")) {
+                    for (Map.Entry<String, Integer> e : zs.entrySet()) w.write(e.getKey() + "\t" + e.getValue() + "\n");
+                } catch (Exception ignored) { }
+            }}).start();
+        }
         final Decoder d = decoder; if (d == null || !dirtyUser) return;
         dirtyUser = false;
         final Map<String, Integer> snap = new HashMap<>(d.getUserCounts());

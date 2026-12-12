@@ -196,6 +196,24 @@ public class Decoder {
         return keySet.contains(w);
     }
 
+    /** 每次点击对 26 个字母的对数似然（含自校准偏移）。 */
+    public float[][] tapLogLik(int mode, List<Tap> taps) {
+        int m = taps.size();
+        float[][] pos = mode == MODE_SINGLE ? posSingle : posFull;
+        float sig = mode == MODE_SINGLE ? sigmaSingle : sigmaFull;
+        float inv = 1f / (2 * sig * sig);
+        float[][] lp = new float[m][26];
+        for (int i = 0; i < m; i++) {
+            Tap t = taps.get(i);
+            for (int c = 0; c < 26; c++) {
+                if (t.exact != 0) { lp[i][c] = (c == t.exact - 'a') ? 0f : -40f; continue; }
+                float dx = t.x - pos[c][0] - offX[mode][c], dy = mode == MODE_SINGLE ? 0 : t.y - pos[c][1] - offY[mode][c];
+                lp[i][c] = -(dx * dx + dy * dy) * inv;
+            }
+        }
+        return lp;
+    }
+
     /** 返回最可能的 k 个候选（小写，含撇号）。 */
     public List<String> decode(int mode, List<Tap> taps, int k) { return decode(mode, taps, k, null); }
 
