@@ -37,17 +37,23 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
 
     @Override public void onCreate() {
         super.onCreate();
+        DebugLog.init(getFilesDir());
+        DebugLog.d("onCreate v" + versionName());
         new Thread(new Runnable() { @Override public void run() {
             try {
+                long t0 = System.currentTimeMillis();
                 Decoder d = new Decoder();
                 d.load(getAssets().open("en_dict.txt"));
+                DebugLog.d("dict loaded " + d.size() + " words in " + (System.currentTimeMillis() - t0) + "ms");
                 d.setUserCounts(loadUser());
                 loadOffsets(d);
                 decoder = d;
                 if (view != null) view.post(new Runnable() { public void run() { if (!taps.isEmpty()) redecode(); else showCands(); } });
-                try { d.loadBigrams(getAssets().open("en_bigram.txt")); } catch (Throwable e) { e.printStackTrace(); }
+                try { long t1 = System.currentTimeMillis(); d.loadBigrams(getAssets().open("en_bigram.txt")); DebugLog.d("bigram loaded in " + (System.currentTimeMillis() - t1) + "ms"); }
+                catch (Throwable e) { DebugLog.d("bigram FAIL " + e); }
             } catch (Throwable e) {
                 loadError = String.valueOf(e);
+                DebugLog.d("dict FAIL " + e);
                 if (view != null) view.post(new Runnable() { public void run() { showCands(); } });
             }
         }}).start();
@@ -55,6 +61,8 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
 
     @Override public View onCreateInputView() {
         view = new KeyboardView(this, this);
+        DebugLog.d("onCreateInputView");
+        showCands();
         return view;
     }
 
@@ -75,6 +83,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
                 || var == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS)) {
             layout = KeyboardView.LAYOUT_FULL; literalMode = true;
         }
+        DebugLog.d("startInput pkg=" + info.packageName + " type=0x" + Integer.toHexString(info.inputType) + " literal=" + literalMode + " view=" + (view != null) + " dec=" + (decoder != null));
         if (view != null) { view.setLayoutMode(layout); view.setShift(false, false); }
         updateAutoCaps();
         showCands();
@@ -91,6 +100,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         if (taps.isEmpty()) return;
         if (cs >= 0 && composeStart < 0) composeStart = cs;
         boolean moved = nss != nse || (composeStart >= 0 && (nss < composeStart || nss > composeStart + composeMax));
+        DebugLog.d("sel " + nss + "," + nse + " cand " + cs + "," + ce + " start=" + composeStart + " max=" + composeMax + (moved ? " RESET" : ""));
         if (moved) {
             InputConnection ic = getCurrentInputConnection();
             resetComposing();
@@ -101,7 +111,9 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
 
     // ---------------- 键盘回调 ----------------
     @Override public void onTap(Decoder.Tap tap, char near, int mode) {
-        InputConnection ic = getCurrentInputConnection(); if (ic == null) return;
+        InputConnection ic = getCurrentInputConnection();
+        DebugLog.d("tap x=" + String.format(java.util.Locale.US, "%.2f", tap.x) + " near=" + near + " ic=" + (ic != null) + " literal=" + literalMode + " taps=" + taps.size());
+        if (ic == null) return;
         if (literalMode) {
             commitWithCase(ic, String.valueOf(near));
             return;
@@ -239,6 +251,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
         if (!res.contains(lit)) res.add(lit); // 字面串放最后，打生词时可选
         while (res.size() > N_CANDS) res.remove(res.size() - 1);
         cands = res;
+        DebugLog.d("decode " + literalString() + " prev=" + prevWord + " -> " + (cands.size() > 4 ? cands.subList(0, 4) : cands));
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) { String t = display(cands.get(0)); ic.setComposingText(t, 1); composeMax = Math.max(composeMax, t.length()); }
         showCands();
@@ -293,7 +306,7 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     private void resetComposing() { taps.clear(); nearest.clear(); cands = new ArrayList<>(); capFirst = allCaps = false; composeStart = -1; composeMax = 0; }
 
     private void showCands() {
-        if (view == null) return;
+        if (view == null) { DebugLog.d("showCands: view null"); return; }
         view.setBarNote(loadError != null ? "词库加载失败：" + loadError : (decoder == null && !literalMode ? "词库加载中…" : null));
         if (taps.isEmpty()) view.setCandidates(literalMode ? new ArrayList<String>() : PUNCT);
         else {
@@ -313,6 +326,10 @@ public class OneRowIME extends InputMethodService implements KeyboardView.Listen
     private void updateAutoCaps() {
         if (view == null || literalMode) return;
         if (!view.isCapsLock()) view.setShift(autoCapsHere(), false);
+    }
+
+    private String versionName() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception e) { return "?"; }
     }
 
     private void loadOffsets(Decoder d) {

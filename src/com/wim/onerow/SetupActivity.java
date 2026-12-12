@@ -16,7 +16,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 public class SetupActivity extends Activity {
-    private TextView status;
+    private TextView status, diag;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -30,7 +30,7 @@ public class SetupActivity extends Activity {
         sv.addView(ll);
 
         TextView t = tv("一行键盘", 28); t.setTextColor(Color.WHITE); ll.addView(t);
-        ll.addView(tv("向 Minuum 致敬的单行输入法 · v0.2.0 英文版", 14));
+        ll.addView(tv("向 Minuum 致敬的单行输入法 · v0.2.1 英文版", 14));
         status = tv("", 15); status.setPadding(0, (int) (16 * dp), 0, (int) (8 * dp)); ll.addView(status);
 
         Button b1 = new Button(this); b1.setText("① 在系统设置里启用「一行键盘」");
@@ -56,6 +56,17 @@ public class SetupActivity extends Activity {
                 + "• 你选过的词会被记住，越用越准（只存在手机本地）", 15);
         help.setPadding(0, (int) (20 * dp), 0, 0);
         ll.addView(help);
+
+        TextView dt = tv("诊断（候选有问题时，打几个字后回到这里，点「复制诊断」发给 Hark）", 15);
+        dt.setPadding(0, (int) (24 * dp), 0, (int) (6 * dp)); ll.addView(dt);
+        Button bc = new Button(this); bc.setText("复制诊断");
+        bc.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            String s = diag.getText().toString();
+            ((android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE)).setPrimaryClip(android.content.ClipData.newPlainText("onerow", s));
+            android.widget.Toast.makeText(SetupActivity.this, "已复制", android.widget.Toast.LENGTH_SHORT).show();
+        } });
+        ll.addView(bc);
+        diag = tv("", 11); diag.setTextIsSelectable(true); ll.addView(diag);
         setContentView(sv);
     }
 
@@ -70,6 +81,23 @@ public class SetupActivity extends Activity {
         boolean active = cur != null && cur.startsWith(getPackageName());
         status.setText(active ? "✅ 已启用并正在使用" : enabled ? "已启用，还没切换过来 → 点 ②" : "还没启用 → 点 ①");
         status.setTextColor(active ? 0xFF6FD08C : 0xFFFFC66D);
+        StringBuilder sb = new StringBuilder();
+        sb.append("Android ").append(android.os.Build.VERSION.RELEASE).append(" / ").append(android.os.Build.MANUFACTURER).append(' ').append(android.os.Build.MODEL).append('\n');
+        try {
+            long t0 = System.currentTimeMillis();
+            com.wim.onerow.engine.Decoder d = new com.wim.onerow.engine.Decoder();
+            d.load(getAssets().open("en_dict.txt"));
+            java.util.List<com.wim.onerow.engine.Decoder.Tap> taps = new java.util.ArrayList<>();
+            for (char ch : "hello".toCharArray()) taps.add(new com.wim.onerow.engine.Decoder.Tap(com.wim.onerow.engine.Decoder.keyPos(0, ch)[0] + 0.6f, 0));
+            sb.append("自检：词库 ").append(d.size()).append(" 词，").append(System.currentTimeMillis() - t0).append("ms；hello 偏移解码 → ").append(d.decode(0, taps, 3)).append('\n');
+        } catch (Throwable e) { sb.append("自检失败：").append(e).append('\n'); }
+        java.io.File f = new java.io.File(getFilesDir(), "debug.log");
+        sb.append("—— 键盘日志 ——\n");
+        if (f.exists()) {
+            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(f))) { String l; while ((l = br.readLine()) != null) sb.append(l).append('\n'); }
+            catch (Exception e) { sb.append(e).append('\n'); }
+        } else sb.append("（还没有日志：键盘还没被调起过）\n");
+        diag.setText(sb.toString());
     }
 
     private TextView tv(String s, int sp) {

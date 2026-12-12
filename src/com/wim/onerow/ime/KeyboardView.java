@@ -109,6 +109,7 @@ public class KeyboardView extends View {
     // ---------- 绘制 ----------
     @Override protected void onDraw(Canvas c) {
         int W = getWidth();
+        DebugLog.draw("draw " + W + "x" + getHeight() + " cands=" + candidates.size() + (candidates.isEmpty() ? "" : " first=" + candidates.get(0)) + " note=" + barNote);
         c.drawRect(0, 0, W, getHeight(), bg);
         drawBar(c, W);
         if (expanded) drawExpanded(c, W);
